@@ -26,6 +26,8 @@ function mockFetch(opts: {
   businessTimezone?: string;
   hlStatus?: number;
   hlBody?: unknown;
+  /** Cita viva ya reservada del contacto; su hora ISO, o nada si no tiene. */
+  booking?: string;
 }) {
   const calls: string[] = [];
   const versions: string[] = [];
@@ -33,6 +35,10 @@ function mockFetch(opts: {
   const fn = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
     const url = String(input);
     calls.push(url);
+
+    if (url.includes("/rest/v1/appointments")) {
+      return jsonResponse(200, opts.booking ? [{ scheduled_at: opts.booking }] : []);
+    }
 
     if (url.includes("/rest/v1/integrations")) {
       return jsonResponse(
@@ -362,4 +368,40 @@ test("sin ninguna zona configurada usa la por defecto", async () => {
   const out = result.output as Record<string, unknown>;
   assert.equal(out.timezone, "America/Mexico_City");
   assert.deepEqual(out.days, { "2026-06-12": ["2026-06-12T09:00:00-06:00"] });
+});
+
+test("si el contacto ya tiene cita viva, no consulta horarios y la confirma", async () => {
+  // Guard del bug del 'horario fantasma': con una reserva ya hecha, la tool no
+  // debe volver a pedir disponibilidad (su propia cita ocupa esa hora y el
+  // modelo acababa diciendo "esa hora se acaba de ocupar").
+  const booking = "2026-06-20T15:00:00+00:00";
+  const { fn, calls } = mockFetch({ booking });
+
+  const result = await withFetch(fn as typeof fetch, () =>
+    checkAvailabilityTool.run({ date_from: "2026-06-12", date_to: "2026-06-30" }, ctx),
+  );
+
+  assert.equal(result.ok, true);
+  const out = result.output as Record<string, unknown>;
+  assert.equal(out.already_booked, true);
+  assert.equal(out.scheduled_at, booking);
+  // No se consultó el calendario: cortamos antes de pedir free-slots.
+  assert.equal(calls.some((u) => u.includes("/free-slots")), false);
+});
+
+test("sin cita previa del contacto, sí consulta los horarios", async () => {
+  // El guard no debe tragarse el flujo normal: con appointments vacío, sigue.
+  const { fn, calls } = mockFetch({
+    hlBody: { "2026-06-12": { slots: ["2026-06-12T15:00:00-04:00"] } },
+  });
+
+  const result = await withFetch(fn as typeof fetch, () =>
+    checkAvailabilityTool.run({ date_from: "2026-06-12", date_to: "2026-06-12" }, ctx),
+  );
+
+  assert.equal(result.ok, true);
+  const out = result.output as Record<string, unknown>;
+  assert.equal(out.already_booked, undefined);
+  assert.equal(out.count, 1);
+  assert.equal(calls.some((u) => u.includes("/free-slots")), true);
 });

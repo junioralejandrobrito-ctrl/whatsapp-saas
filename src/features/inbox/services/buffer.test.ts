@@ -348,8 +348,14 @@ mock.module("./highlevel-client.ts", {
   },
 });
 
-const { processNextBatch, upsertBatch, reconcileOrphanedMessages, hasTimeToClaim, splitIntoBubbles } =
-  await import("./buffer.ts");
+const {
+  processNextBatch,
+  upsertBatch,
+  reconcileOrphanedMessages,
+  hasTimeToClaim,
+  splitIntoBubbles,
+  sanitizeOutgoing,
+} = await import("./buffer.ts");
 
 // ── fixtures ─────────────────────────────────────────────────────────────────
 
@@ -1536,15 +1542,25 @@ test("a retry owing a handoff after a write still tells the team to check the wr
 
 // ── multi-bubble replies ──────────────────────────────────────────────────────
 
-test("splitIntoBubbles splits on blank lines, trims, drops empties and caps at 4", () => {
-  // No blank line: one bubble, the ORIGINAL text, untouched (byte-for-byte).
-  assert.deepEqual(splitIntoBubbles("  hola\ncomo estas  "), ["  hola\ncomo estas  "]);
+test("splitIntoBubbles splits on any line break, trims, drops empties and caps at 4", () => {
+  // No line break at all: one bubble, the ORIGINAL text, untouched (byte-for-byte).
+  assert.deepEqual(splitIntoBubbles("  hola como estas  "), ["  hola como estas  "]);
+  // A single line break now splits into separate, trimmed bubbles.
+  assert.deepEqual(splitIntoBubbles("  hola\ncomo estas  "), ["hola", "como estas"]);
   // Blank line(s) between thoughts → separate, trimmed bubbles; empties dropped.
   assert.deepEqual(splitIntoBubbles("uno\n\ndos\n\n   \n\ntres"), ["uno", "dos", "tres"]);
-  // A line of only whitespace still counts as a blank-line break.
+  // A line of only whitespace still counts as a break.
   assert.deepEqual(splitIntoBubbles("a\n \nb"), ["a", "b"]);
   // More than 4 thoughts: the overflow folds back onto the 4th (no text lost).
-  assert.deepEqual(splitIntoBubbles("1\n\n2\n\n3\n\n4\n\n5\n\n6"), ["1", "2", "3", "4\n\n5\n\n6"]);
+  assert.deepEqual(splitIntoBubbles("1\n2\n3\n4\n5\n6"), ["1", "2", "3", "4\n\n5\n\n6"]);
+});
+
+test("sanitizeOutgoing strips the Spanish opening marks ¿ and ¡", () => {
+  assert.equal(sanitizeOutgoing("¿A qué email te la mando?"), "A qué email te la mando?");
+  assert.equal(sanitizeOutgoing("¡Hola! qué tal?"), "Hola! qué tal?");
+  assert.equal(sanitizeOutgoing("Hola, ¿cómo estás?"), "Hola, cómo estás?");
+  // Nothing to strip: unchanged.
+  assert.equal(sanitizeOutgoing("Trabajas por tu cuenta?"), "Trabajas por tu cuenta?");
 });
 
 test("(a) a blank-line reply is sent as N separate messages, in order, each tagged", async () => {

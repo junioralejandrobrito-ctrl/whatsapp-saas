@@ -3,6 +3,48 @@ import type { Tool, ToolContext, ToolResult } from "../core/tool";
 import { resolveCalendarId } from "../lib/calendar-id";
 import { buildAvailabilityOutput, groupByDay, zonedDayRange } from "../lib/slots";
 
+/**
+ * If the contact already has a live booking, returns its time; else null.
+ *
+ * Guards the ghost-appointment bug: once a cita is booked, the model must not
+ * ask for availability again — the free-slots call no longer lists that hour
+ * (the contact's own appointment holds it), and the model then tells the lead
+ * "esa hora se acaba de ocupar". A genuine change of time goes through
+ * reschedule_highlevel, not a fresh search, so here we just point the model
+ * back at the cita it already has.
+ */
+async function existingBooking(ctx: ToolContext): Promise<string | null> {
+  if (!ctx.contactId) return null;
+  const base = process.env.NEXT_PUBLIC_SUPABASE_URL;
+  const key = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  if (!base || !key) return null;
+
+  // PostgREST, igual que el resto de accesos a Supabase en las tools (ver
+  // getHLConfig). Solo citas futuras y vivas; nos basta la más próxima.
+  const params = new URLSearchParams({
+    select: "scheduled_at",
+    workspace_id: `eq.${ctx.workspaceId}`,
+    contact_id: `eq.${ctx.contactId}`,
+    status: "in.(booked,confirmed)",
+    scheduled_at: `gte.${new Date().toISOString()}`,
+    order: "scheduled_at.asc",
+    limit: "1",
+  });
+
+  try {
+    const res = await fetch(`${base}/rest/v1/appointments?${params.toString()}`, {
+      headers: { apikey: key, Authorization: `Bearer ${key}` },
+    });
+    if (!res.ok) return null;
+    const rows = (await res.json()) as Array<{ scheduled_at?: string }>;
+    return rows[0]?.scheduled_at ?? null;
+  } catch {
+    // Ante un fallo al consultar la reserva, no bloqueamos la búsqueda de
+    // horarios: seguir adelante es el comportamiento previo a este guard.
+    return null;
+  }
+}
+
 const schema = z.object({
   date_from: z
     .string()
@@ -57,6 +99,20 @@ function readSlots(data: unknown): unknown[] | null {
 }
 
 async function run(args: Args, ctx: ToolContext): Promise<ToolResult> {
+  // Ghost-appointment guard: never re-offer slots when a booking already holds
+  // one of them (see existingBooking). Confirm the cita the contact has instead.
+  const already = await existingBooking(ctx);
+  if (already) {
+    return {
+      ok: true,
+      output: {
+        already_booked: true,
+        scheduled_at: already,
+        note: "El cliente ya tiene una cita reservada. No consultes disponibilidad ni ofrezcas horarios otra vez: confírmale la cita que ya tiene. Si pide cambiarla, usa la herramienta de reprogramar.",
+      },
+    };
+  }
+
   const { getHLConfig } = await import("../../inbox/services/highlevel-client");
   const { getBusinessInfo } = await import("../../inbox/services/business-info");
   const { schedulingTimeZone } = await import("../../inbox/services/scheduling-timezone");

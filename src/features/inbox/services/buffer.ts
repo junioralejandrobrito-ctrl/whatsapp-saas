@@ -98,29 +98,41 @@ function sleep(ms: number): Promise<void> {
 }
 
 /**
- * The pause between a reply's bubbles so they arrive naturally (~900 ms).
- * WA_BUBBLE_DELAY_MS overrides it — the tests set 0 so they don't wait.
+ * The pause between a reply's bubbles so they arrive like a person typing
+ * (~3.5 s). WA_BUBBLE_DELAY_MS overrides it — the tests set 0 so they don't wait.
  */
 function bubbleDelayMs(): number {
   const raw = process.env.WA_BUBBLE_DELAY_MS;
-  if (raw == null) return 900;
+  if (raw == null) return 3500;
   const n = Number(raw);
-  return Number.isFinite(n) && n >= 0 ? n : 900;
+  return Number.isFinite(n) && n >= 0 ? n : 3500;
 }
 
 /**
  * Splits a reply into the separate WhatsApp bubbles it should be sent as, on
- * blank lines (one or more empty lines between thoughts). Each bubble is
- * trimmed and empty ones are dropped, capped at MAX_BUBBLES — any overflow is
- * folded back onto the last bubble so none of the model's text is lost.
+ * any line break (a single newline, a blank line, or several — the model uses a
+ * line break between thoughts). Each bubble is trimmed and empty ones are
+ * dropped, capped at MAX_BUBBLES — any overflow is folded back onto the last
+ * bubble so none of the model's text is lost.
  *
- * A reply with no blank-line break (one thought) comes back as the ORIGINAL
+ * A reply with no line break at all (one thought) comes back as the ORIGINAL
  * text, unchanged, so a single-bubble send is byte-for-byte what it was before
  * this feature: no trim, same body, same meta.
  */
+/**
+ * Strips the Spanish opening marks ¿ and ¡ from an outgoing bubble. The setter
+ * must never send them, and a prompt rule alone is not reliable — the model
+ * slips, and worse, when told to "fix" them it apologises to the lead. We remove
+ * them silently at send time instead, together with any space the mark leaves
+ * behind ("Hola, ¿cómo..." → "Hola, cómo...").
+ */
+export function sanitizeOutgoing(text: string): string {
+  return text.replace(/[¿¡]\s*/g, "");
+}
+
 export function splitIntoBubbles(text: string): string[] {
   const parts = text
-    .split(/\n\s*\n/)
+    .split(/\n+/)
     .map((p) => p.trim())
     .filter((p) => p.length > 0);
   // One thought (or a reply that is only whitespace): send it exactly as-is.
@@ -1445,7 +1457,7 @@ async function deliverReply(
     const dispatchResult = await dispatchText({
       workspaceId: batch.workspace_id,
       conversationId: batch.conversation_id,
-      body: parts[i],
+      body: sanitizeOutgoing(parts[i]),
       // AI-generated: no senderUserId
       recordRetryableFailure: isLastAttempt,
       // A reply blocked by the 24h window or an opt-out stays visible.
